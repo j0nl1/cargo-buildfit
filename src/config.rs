@@ -4,6 +4,14 @@ use std::{env, path::PathBuf};
 
 pub const GIB: u64 = 1 << 30;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum QuotaEnforcement {
+    #[default]
+    Strict,
+    Admission,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -13,6 +21,7 @@ pub struct Config {
     pub allowed_roots: Vec<PathBuf>,
     pub pins: Vec<PathBuf>,
     pub quota_gib: u64,
+    pub quota_enforcement: QuotaEnforcement,
     pub low_water_percent: u64,
     pub reserve_gib: u64,
     pub stop_below_gib: u64,
@@ -20,6 +29,7 @@ pub struct Config {
     pub min_age_seconds: u64,
     pub max_remove_gib: u64,
     pub max_scan_files: usize,
+    pub max_pool_scan_files: usize,
     pub check_interval_seconds: u64,
     pub max_cleanup_seconds: u64,
     pub worktrees: bool,
@@ -55,6 +65,7 @@ impl Default for Config {
             allowed_roots: vec![],
             pins: vec![],
             quota_gib: 250,
+            quota_enforcement: QuotaEnforcement::Strict,
             low_water_percent: 80,
             reserve_gib: 150,
             stop_below_gib: 30,
@@ -62,6 +73,7 @@ impl Default for Config {
             min_age_seconds: 3600,
             max_remove_gib: 40,
             max_scan_files: 2_000_000,
+            max_pool_scan_files: 2_000_000,
             check_interval_seconds: 300,
             max_cleanup_seconds: 30,
             worktrees: true,
@@ -94,15 +106,7 @@ impl Config {
         } else {
             Self::default()
         };
-        if value.stop_below_gib > value.reserve_gib
-            || value.low_water_percent == 0
-            || value.low_water_percent > 100
-            || value.quota_gib == 0
-            || value.max_scan_files == 0
-            || value.max_remove_gib == 0
-        {
-            bail!("invalid thresholds or scan limits");
-        }
+        value.validate()?;
         for p in [
             &value.real_cargo,
             &value.state_dir,
@@ -169,14 +173,31 @@ impl Config {
                 }
             }
         }
+        self.validate().context("invalid project buildfit policy")
+    }
+
+    fn validate(&self) -> Result<()> {
         if self.stop_below_gib > self.reserve_gib
             || !(1..=100).contains(&self.low_water_percent)
             || self.quota_gib == 0
             || self.max_cleanup_seconds == 0
             || self.max_scan_files == 0
+            || self.max_pool_scan_files == 0
             || self.max_remove_gib == 0
+            || [
+                self.quota_gib,
+                self.reserve_gib,
+                self.stop_below_gib,
+                self.build_headroom_gib,
+                self.max_remove_gib,
+            ]
+            .iter()
+            .any(|gib| gib.checked_mul(GIB).is_none())
+            || std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(self.max_cleanup_seconds))
+                .is_none()
         {
-            bail!("invalid project buildfit policy");
+            bail!("invalid thresholds, units or bounded inspection limits");
         }
         Ok(())
     }
@@ -187,6 +208,7 @@ impl Config {
         macro_rules! assign { ($($key:ident),*) => { $(if let Some(v) = values.$key { self.$key = v; })* }; }
         assign!(
             quota_gib,
+            quota_enforcement,
             low_water_percent,
             reserve_gib,
             stop_below_gib,
@@ -194,6 +216,7 @@ impl Config {
             min_age_seconds,
             max_remove_gib,
             max_scan_files,
+            max_pool_scan_files,
             check_interval_seconds,
             max_cleanup_seconds,
             line_tables_only,
@@ -207,6 +230,7 @@ impl Config {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 struct ProjectPolicy {
     quota_gib: Option<u64>,
+    quota_enforcement: Option<QuotaEnforcement>,
     low_water_percent: Option<u64>,
     reserve_gib: Option<u64>,
     stop_below_gib: Option<u64>,
@@ -214,6 +238,7 @@ struct ProjectPolicy {
     min_age_seconds: Option<u64>,
     max_remove_gib: Option<u64>,
     max_scan_files: Option<usize>,
+    max_pool_scan_files: Option<usize>,
     check_interval_seconds: Option<u64>,
     max_cleanup_seconds: Option<u64>,
     line_tables_only: Option<bool>,

@@ -40,12 +40,15 @@ fn candidate(path: &Path, key: &str, mtime: i64) -> artifacts::Candidate {
     let mut identity = artifacts::Identity::read(path).unwrap();
     identity.mtime = mtime;
     artifacts::Candidate {
+        kind: artifacts::ArtifactKind::Test,
         path: path.into(),
         target: path.parent().unwrap().into(),
         source: path.parent().unwrap().into(),
         profile: path.parent().unwrap().into(),
         fingerprint: path.with_extension("json"),
         fingerprint_sha256: String::new(),
+        fingerprint_identity: identity.clone(),
+        retained: None,
         key: key.into(),
         identity,
         last_used: mtime.max(0) as u64,
@@ -277,6 +280,26 @@ fn output_size_deduplicates_hard_links_and_preserves_unknowns() {
     let pool = artifacts::measure(&config(&t), &[(target, t.0.clone())]).unwrap();
     assert!(pool.candidates.is_empty());
     assert!(p.exists());
+}
+
+#[test]
+fn inventory_budget_does_not_accumulate_between_independent_targets() {
+    let t = Temp::new();
+    let roots: Vec<_> = ["a", "b"]
+        .into_iter()
+        .map(|name| {
+            let target = t.0.join(name);
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("output"), b"owned fixture").unwrap();
+            (target, t.0.clone())
+        })
+        .collect();
+    let mut cfg = config(&t);
+    cfg.max_scan_files = 2;
+    assert!(
+        artifacts::measure(&cfg, &roots).is_ok(),
+        "each independent root fits the inventory budget"
+    );
 }
 #[test]
 fn source_guard_detects_tracked_and_untracked_edits() {
@@ -534,6 +557,13 @@ fn record_lock_child_fixture() {
     let mut record: libc::flock = unsafe { std::mem::zeroed() };
     record.l_type = libc::F_WRLCK as _;
     record.l_whence = libc::SEEK_SET as _;
+    if env::var_os("BUILDFIT_TEST_EXPECT_RECORD_CONFLICT").is_some() {
+        assert_ne!(
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &record) },
+            0
+        );
+        return;
+    }
     assert_eq!(
         unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &record) },
         0
@@ -597,3 +627,7 @@ fn installed_binary_launchd_plist_protects_its_configured_output() {
     assert!(snapshot.incomplete.is_empty());
     assert!(snapshot.protected(&target));
 }
+
+#[cfg(target_os = "linux")]
+#[path = "tests_retention.rs"]
+mod retention_tests;

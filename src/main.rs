@@ -6,12 +6,16 @@ mod config;
 mod consumers;
 mod executable;
 mod git;
+mod incremental;
+mod inventory;
 mod lease;
 mod locks;
 mod pipeline;
 mod platform;
 #[cfg(target_os = "macos")]
 mod plist_macos;
+mod quota;
+mod retention;
 #[cfg(windows)]
 mod windows;
 
@@ -107,12 +111,20 @@ fn entry() -> Result<i32> {
     if !build_volume.is_absolute() {
         build_volume = cwd.join(build_volume);
     }
+    let mut invocation_target = None;
     let roots = match artifacts::metadata(&cfg, None, &args) {
         Ok(meta) => {
             if let Some(path) = meta["target_directory"].as_str() {
                 build_volume = PathBuf::from(path);
             }
             cfg.apply_project(&meta)?;
+            if let (Some(target), Some(source)) = (
+                meta["target_directory"].as_str(),
+                meta["workspace_root"].as_str(),
+            ) {
+                invocation_target =
+                    Some((PathBuf::from(target), PathBuf::from(source).canonicalize()?));
+            }
             match artifacts::discover(&cfg, &args, &meta) {
                 Ok(roots) => roots,
                 Err(error) => {
@@ -131,7 +143,7 @@ fn entry() -> Result<i32> {
         if let Some(receipt) = pipeline::maintain(&cfg, &roots, &action, action == "status", true)?
         {
             println!("{}", serde_json::to_string_pretty(&receipt)?);
-            if !receipt.errors.is_empty() {
+            if !receipt.errors.is_empty() || !receipt.quota_met {
                 return Ok(75);
             }
         } else {
@@ -139,9 +151,26 @@ fn entry() -> Result<i32> {
         }
         return Ok(0);
     }
-    let owned_lease =
-        lease::OwnedLease::new(&cfg.state_dir, roots.iter().map(|r| r.0.clone()).collect())?;
-    if let Err(error) = pipeline::maintain(&cfg, &roots, "preflight", false, false) {
+    let (requested_target, requested_source) =
+        invocation_target.ok_or(quota::Rejection::UnqualifiedScope)?;
+    let ancestor = artifacts::existing_ancestor(&requested_target)?;
+    let canonical_target = ancestor
+        .canonicalize()?
+        .join(requested_target.strip_prefix(&ancestor)?);
+    let (target, source) = roots
+        .iter()
+        .find(|(target, source)| *target == canonical_target && *source == requested_source)
+        .cloned()
+        .ok_or(quota::Rejection::UnqualifiedScope)?;
+    quota::require_backend(cfg.quota_enforcement)?;
+    let owned_lease = lease::OwnedLease::new(&cfg.state_dir, vec![target.clone()])?;
+    let targets: Vec<_> = roots.iter().map(|r| r.0.clone()).collect();
+    let own_headroom = cfg.build_headroom_gib.saturating_mul(GIB);
+    let requested =
+        own_headroom.saturating_add(lease::quota_reserved_bytes(&cfg.state_dir, &targets)?);
+    if let Err(error) =
+        pipeline::maintain_for_admission(&cfg, &roots, "preflight", false, false, requested)
+    {
         eprintln!("buildfit: maintenance skipped safely: {error:#}");
     }
     while !build_volume.exists() {
@@ -154,10 +183,33 @@ fn entry() -> Result<i32> {
     let free = pipeline::available(&build_volume)?;
     let reserved = lease::reserved_bytes(&cfg.state_dir)?;
     let inherited = lease::ancestor_reserved_bytes(&cfg.state_dir)?;
-    let own_headroom = cfg.build_headroom_gib.saturating_mul(GIB);
+    let pool = inventory::usage(&cfg, &roots)?;
+    for root in pool.inventory.iter().filter(|i| !i.complete) {
+        eprintln!(
+            "buildfit: incomplete admission inventory {} at {:?}: {} ({} visits; limit {})",
+            root.target.display(),
+            root.stopped_at,
+            root.error.as_deref().unwrap_or("unknown"),
+            root.visited,
+            root.limit
+        );
+    }
+    let quota_reserved = lease::quota_reserved_bytes(&cfg.state_dir, &targets)?;
+    quota::admit(
+        pool.complete,
+        pool.bytes,
+        quota_reserved,
+        own_headroom,
+        cfg.quota_gib.saturating_mul(GIB),
+    )
+    .context("No build started")?;
     pipeline::admit(&cfg, free.saturating_sub(reserved.saturating_sub(inherited)).saturating_sub(own_headroom))
         .with_context(||format!("{:.2} GiB physically free, {:.2} GiB reserved by active pipelines, {} GiB requested build headroom",free as f64/GIB as f64,reserved as f64/GIB as f64,cfg.build_headroom_gib))?;
     owned_lease.admit(own_headroom)?;
+    retention::prepare(&cfg, &target, &source)?;
+    eprintln!(
+        "buildfit: quota-enforcement=admission; output limits are cooperative, not a runtime hard ceiling"
+    );
     drop(admission_lock);
     if free < cfg.reserve_gib.saturating_mul(GIB) {
         eprintln!(
@@ -168,8 +220,34 @@ fn entry() -> Result<i32> {
         );
     }
     let code = delegate(&cfg, &args, cfg.line_tables_only)?;
-    if let Err(error) = pipeline::maintain(&cfg, &roots, "postflight", false, false) {
+    let usage_recorded = (|| -> Result<()> {
+        let _admission = locks::Lock::acquire(&cfg.state_dir.join("admission.lock"), true)?;
+        retention::finish_use(&cfg, &target, &source)
+    })();
+    if let Err(error) = &usage_recorded {
+        eprintln!("buildfit: output use checkpoint failed: {error:#}; Cargo exited with {code}");
+    }
+    if let Err(error) = pipeline::maintain(&cfg, &roots, "postflight", false, true) {
         eprintln!("buildfit: postflight deferred safely: {error:#}");
+    }
+    let pool = inventory::usage(&cfg, &roots)?;
+    let quota_result = quota::admit(
+        pool.complete,
+        pool.bytes,
+        0,
+        0,
+        cfg.quota_gib.saturating_mul(GIB),
+    );
+    if let Err(error) = quota_result {
+        eprintln!(
+            "buildfit: postflight {error}; Cargo exited with {code}; output lease will be released"
+        );
+        if code == 0 {
+            return Ok(75);
+        }
+    }
+    if code == 0 && usage_recorded.is_err() {
+        return Ok(75);
     }
     Ok(code)
 }
