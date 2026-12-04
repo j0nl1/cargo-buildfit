@@ -8,6 +8,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::Command,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,14 +40,30 @@ impl Identity {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    Test,
+    Binary,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetainedExecutable {
+    pub path: PathBuf,
+    pub identity: Identity,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Candidate {
+    pub kind: ArtifactKind,
     pub path: PathBuf,
     pub target: PathBuf,
     pub source: PathBuf,
     pub profile: PathBuf,
     pub fingerprint: PathBuf,
     pub fingerprint_sha256: String,
+    pub fingerprint_identity: Identity,
+    pub retained: Option<RetainedExecutable>,
     pub key: String,
     pub identity: Identity,
     pub last_used: u64,
@@ -59,6 +76,12 @@ pub struct Pool {
     pub candidates: Vec<Candidate>,
     pub retained_latest: usize,
     pub skips: BTreeMap<String, usize>,
+    #[serde(skip)]
+    pub inventories: Vec<crate::inventory::Inventory>,
+    pub inventory: Vec<crate::inventory::Diagnostic>,
+    pub complete: bool,
+    #[serde(skip)]
+    pub owned_generations: BTreeMap<PathBuf, u64>,
 }
 
 pub fn metadata(cfg: &Config, manifest: Option<&Path>, args: &[String]) -> Result<Value> {
@@ -119,6 +142,7 @@ pub fn discover(cfg: &Config, _args: &[String], first: &Value) -> Result<Vec<(Pa
     } else {
         vec![git_root.clone()]
     };
+    let mut inspected = 0;
     for root in worktrees {
         let workspace = root.join(relative);
         let m = if workspace == source {
@@ -133,6 +157,10 @@ pub fn discover(cfg: &Config, _args: &[String], first: &Value) -> Result<Vec<(Pa
             {
                 continue;
             }
+            inspected += 1;
+            if inspected >= 64 {
+                bail!("worktree metadata inspection limit reached");
+            }
             match metadata(cfg, Some(&workspace.join("Cargo.toml")), &[]) {
                 Ok(m) => m,
                 Err(_) => continue,
@@ -143,30 +171,43 @@ pub fn discover(cfg: &Config, _args: &[String], first: &Value) -> Result<Vec<(Pa
                 .as_str()
                 .context("target directory missing")?,
         );
-        if !target.exists() {
+        if !target.parent().is_some_and(Path::is_dir) {
             continue;
         }
         #[cfg(windows)]
-        crate::windows::file::reject_reparse_components(&target)?;
+        crate::windows::file::reject_reparse_components(&existing_ancestor(&target)?)?;
         #[cfg(windows)]
-        let target = target.canonicalize()?;
-        if target.canonicalize()? != target || !cfg.permitted(&target) {
+        let target = {
+            let ancestor = existing_ancestor(&target)?;
+            ancestor
+                .canonicalize()?
+                .join(target.strip_prefix(&ancestor)?)
+        };
+        if existing_ancestor(&target)?.canonicalize()? != existing_ancestor(&target)?
+            || !cfg.permitted(&target)
+        {
             continue;
         }
-        if crate::platform::file_info(&target)?.device
+        if crate::platform::file_info(&existing_ancestor(&target)?)?.device
             != crate::platform::file_info(&source)?.device
+        {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        if crate::platform::mount_id(&existing_ancestor(&target)?)?
+            != crate::platform::mount_id(&workspace)?
         {
             continue;
         }
         if !target.starts_with(&workspace)
             || target == workspace
-            || !workspace.join("Cargo.lock").is_file()
+            || (!workspace.join("Cargo.lock").is_file() && target.exists())
         {
             continue;
         }
         // Dedicated target/build-dir layouts need a separately qualified policy.
         if let Some(build) = m["build_directory"].as_str()
-            && Path::new(build).canonicalize().ok().as_ref() != Some(&target)
+            && Path::new(build) != target
         {
             continue;
         }
@@ -185,40 +226,96 @@ pub fn discover(cfg: &Config, _args: &[String], first: &Value) -> Result<Vec<(Pa
     Ok(result)
 }
 
+#[cfg(test)]
 pub fn measure(cfg: &Config, roots: &[(PathBuf, PathBuf)]) -> Result<Pool> {
-    let mut seen = BTreeSet::new();
-    let mut remaining = cfg.max_scan_files;
-    let mut bytes = 0;
-    for (target, _) in roots {
-        bytes += size(target, &mut seen, &mut remaining)?;
-    }
+    measure_from(cfg, roots, 0)
+}
+
+pub fn measure_from(cfg: &Config, roots: &[(PathBuf, PathBuf)], start: usize) -> Result<Pool> {
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(cfg.max_cleanup_seconds))
+        .context("inventory time budget is too large")?;
+    let inventories = crate::inventory::scan(cfg, roots, start, deadline);
+    let bytes = crate::inventory::allocated(&inventories);
+    let complete = inventories.iter().all(|i| i.diagnostic.complete);
     let mut all = vec![];
     let mut skips = BTreeMap::new();
-    for (target, source) in roots {
-        let mut profiles = vec![];
-        profiles_in(target, 0, &mut profiles)?;
-        for profile in profiles {
-            let deps = profile.join("deps");
-            if !deps.is_dir() {
+    let mut owned_generations = BTreeMap::new();
+    for inventory in inventories.iter().filter(|i| i.diagnostic.complete) {
+        let target = &inventory.diagnostic.target;
+        let source = &roots.iter().find(|(t, _)| t == target).unwrap().1;
+        if let Ok(owner) = crate::retention::ownership(cfg, target, source) {
+            // Cold owned targets use whole-target retirement exclusively. A recent
+            // pipeline must not retain superseded tests throughout the target.
+            #[cfg(target_os = "linux")]
+            if !crate::retention::recent(&owner, inventory, cfg.min_age_seconds) {
                 continue;
             }
+            owned_generations.insert(target.clone(), owner.use_generation);
+        }
+        let mut children: BTreeMap<&Path, Vec<&crate::inventory::Entry>> = BTreeMap::new();
+        for entry in &inventory.entries {
+            if let Some(parent) = entry.path.parent() {
+                children.entry(parent).or_default().push(entry);
+            }
+        }
+        let mut profiles = BTreeSet::new();
+        for path in inventory
+            .directories
+            .keys()
+            .filter(|path| path.file_name().is_some_and(|n| n == ".fingerprint"))
+        {
+            let Some(profile) = path.parent() else {
+                continue;
+            };
+            if profile.strip_prefix(target)?.components().count() <= 4
+                && !profile
+                    .ancestors()
+                    .skip(1)
+                    .any(|parent| profiles.contains(parent))
+            {
+                profiles.insert(profile);
+            }
+        }
+        for profile in profiles {
+            let deps = profile.join("deps");
+            let fingerprint = profile.join(".fingerprint");
             let mut by_hash: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
-            for p in fs::read_dir(profile.join(".fingerprint"))? {
-                let p = p?.path();
-                if let Some((_, hash)) = p
+            for e in children
+                .get(fingerprint.as_path())
+                .into_iter()
+                .flatten()
+                .filter(|e| e.info.directory && !e.info.reparse)
+            {
+                if let Some((_, hash)) = e
+                    .path
                     .file_name()
                     .and_then(|n| n.to_str())
                     .and_then(|n| n.rsplit_once('-'))
                     && is_hash(hash)
-                    && !crate::platform::metadata_is_link(&fs::symlink_metadata(&p)?)
                 {
-                    by_hash.entry(hash.to_owned()).or_default().push(p);
+                    by_hash
+                        .entry(hash.to_owned())
+                        .or_default()
+                        .push(e.path.clone());
                 }
             }
-            for p in fs::read_dir(&deps)? {
-                let p = p?.path();
-                match candidate(&p, target, source, &profile, &by_hash) {
-                    Ok(Some(c)) => all.push(c),
+            for e in children.get(deps.as_path()).into_iter().flatten() {
+                if Instant::now() >= deadline {
+                    *skips
+                        .entry("candidate inspection time budget".to_owned())
+                        .or_default() += 1;
+                    break;
+                }
+                match candidate(&e.path, target, source, profile, &by_hash) {
+                    Ok(Some(c))
+                        if c.kind == ArtifactKind::Test
+                            || cfg!(target_os = "linux")
+                                && owned_generations.contains_key(target) =>
+                    {
+                        all.push(c)
+                    }
+                    Ok(Some(_)) => {}
                     Ok(None) => {}
                     Err(_) => {
                         *skips
@@ -237,6 +334,10 @@ pub fn measure(cfg: &Config, roots: &[(PathBuf, PathBuf)]) -> Result<Pool> {
         candidates,
         retained_latest,
         skips,
+        complete,
+        inventory: inventories.iter().map(|i| i.diagnostic.clone()).collect(),
+        inventories,
+        owned_generations,
     })
 }
 
@@ -256,7 +357,7 @@ pub(crate) fn read_fingerprint(path: &Path) -> Result<Vec<u8>> {
     }
     Ok(data)
 }
-fn candidate(
+pub(crate) fn candidate(
     path: &Path,
     target: &Path,
     source: &Path,
@@ -284,18 +385,36 @@ fn candidate(
         bail!("ambiguous Cargo fingerprint");
     }
     let mut jsons = vec![];
-    for p in fs::read_dir(&dirs[0])? {
+    for (index, p) in fs::read_dir(&dirs[0])?.enumerate() {
+        if index >= 1024 {
+            bail!("fingerprint directory inspection limit reached");
+        }
         let p = p?.path();
-        if p.file_name()
-            .and_then(|x| x.to_str())
-            .is_some_and(|n| n.starts_with("test-") && n.ends_with(".json"))
-        {
+        if p.file_name().and_then(|x| x.to_str()).is_some_and(|n| {
+            (n.starts_with("test-") || n.starts_with("bin-")) && n.ends_with(".json")
+        }) {
             jsons.push(p);
         }
     }
     if jsons.len() != 1 {
         return Ok(None);
     }
+    let fingerprint_name = jsons[0]
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("invalid fingerprint name")?;
+    let kind = if let Some(binary) = fingerprint_name.strip_prefix("bin-") {
+        let binary = binary
+            .strip_suffix(".json")
+            .context("invalid binary fingerprint")?;
+        let executable_name = name.rsplit_once('-').context("invalid executable name")?.0;
+        if binary.replace('-', "_") != executable_name.replace('-', "_") {
+            bail!("binary target name does not match Cargo fingerprint");
+        }
+        ArtifactKind::Binary
+    } else {
+        ArtifactKind::Test
+    };
     let identity = Identity::read(path)?;
     if identity.links != 1 || identity.allocated == 0 {
         bail!("linked or empty artifact");
@@ -334,7 +453,7 @@ fn candidate(
         .rsplit_once('-')
         .unwrap()
         .0;
-    let fields: Vec<_> = [
+    let mut fields: Vec<_> = [
         "features",
         "declared_features",
         "target",
@@ -347,6 +466,12 @@ fn candidate(
     .iter()
     .map(|k| (*k, value.get(*k).cloned()))
     .collect();
+    if kind == ArtifactKind::Binary {
+        if !value.get("path").is_some_and(Value::is_u64) {
+            bail!("missing or invalid binary source identity");
+        }
+        fields.push(("path", value.get("path").cloned()));
+    }
     // Keep a newest executable per source checkout AND full build configuration.
     let key = format!(
         "{}:{package}:{}:{}",
@@ -356,12 +481,15 @@ fn candidate(
     );
     use sha2::{Digest, Sha256};
     Ok(Some(Candidate {
+        kind,
         path: path.to_owned(),
         target: target.to_owned(),
         source: source.to_owned(),
         profile: profile.to_owned(),
         fingerprint: jsons[0].clone(),
         fingerprint_sha256: format!("{:x}", Sha256::digest(&data)),
+        fingerprint_identity: Identity::read(&jsons[0])?,
+        retained: None,
         key,
         identity,
         last_used,
@@ -377,44 +505,27 @@ pub fn superseded(all: Vec<Candidate>) -> (Vec<Candidate>, usize) {
     let mut candidates = vec![];
     for (_, mut group) in grouped {
         group.sort_by_key(|c| (c.identity.mtime, c.identity.mtime_ns, c.path.clone()));
-        group.pop();
-        candidates.extend(group);
+        if let Some(latest) = group.pop() {
+            let retained = RetainedExecutable {
+                path: latest.path,
+                identity: latest.identity,
+            };
+            for mut candidate in group {
+                candidate.retained = Some(retained.clone());
+                candidates.push(candidate);
+            }
+        }
     }
     candidates.sort_by_key(|c| (c.identity.mtime, c.identity.mtime_ns));
     (candidates, retained)
 }
 
-fn size(path: &Path, seen: &mut BTreeSet<(u64, u128)>, remaining: &mut usize) -> Result<u64> {
-    if *remaining == 0 {
-        bail!("bounded output inventory exceeded");
-    }
-    *remaining -= 1;
-    let m = crate::platform::file_info(path)?;
-    if !seen.insert((m.device, m.inode)) {
-        return Ok(0);
-    }
-    let mut n = m.allocated;
-    if m.directory && !m.reparse {
-        for p in fs::read_dir(path)? {
-            n += size(&p?.path(), seen, remaining)?;
+pub fn existing_ancestor(path: &Path) -> Result<PathBuf> {
+    let mut ancestor = path.to_owned();
+    while !ancestor.exists() {
+        if !ancestor.pop() {
+            bail!("output volume unavailable");
         }
     }
-    Ok(n)
-}
-fn profiles_in(path: &Path, depth: usize, profiles: &mut Vec<PathBuf>) -> Result<()> {
-    if depth > 4 {
-        return Ok(());
-    }
-    if path.join(".fingerprint").is_dir() {
-        profiles.push(path.to_owned());
-        return Ok(());
-    }
-    for p in fs::read_dir(path)? {
-        let p = p?.path();
-        let m = fs::symlink_metadata(&p)?;
-        if m.is_dir() && !crate::platform::metadata_is_link(&m) {
-            profiles_in(&p, depth + 1, profiles)?;
-        }
-    }
-    Ok(())
+    Ok(ancestor)
 }

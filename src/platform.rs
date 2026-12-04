@@ -132,7 +132,7 @@ pub fn output(command: &mut std::process::Command) -> Result<std::process::Outpu
     })
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileInfo {
     pub device: u64,
     pub inode: u128,
@@ -224,4 +224,44 @@ pub fn busy_error(error: &anyhow::Error) -> bool {
             .and_then(|e| e.raw_os_error())
             .is_some_and(|e| [5, 32, 33, 1224].contains(&e))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn mount_id_at(directory: libc::c_int, path: &std::ffi::CStr, flags: libc::c_int) -> Result<u64> {
+    let mut info: libc::statx = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::statx(
+            directory,
+            path.as_ptr(),
+            flags,
+            libc::STATX_MNT_ID,
+            &mut info,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if info.stx_mask & libc::STATX_MNT_ID == 0 {
+        anyhow::bail!("mount identity unavailable; output retained (STATX_MNT_ID required)");
+    }
+    Ok(info.stx_mnt_id)
+}
+#[cfg(target_os = "linux")]
+pub fn mount_id(path: &std::path::Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    mount_id_at(
+        libc::AT_FDCWD,
+        &path,
+        libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+    )
+}
+#[cfg(target_os = "linux")]
+pub fn mount_id_fd(file: &std::fs::File) -> Result<u64> {
+    use std::os::fd::AsRawFd;
+    mount_id_at(
+        file.as_raw_fd(),
+        c"",
+        libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
+    )
 }

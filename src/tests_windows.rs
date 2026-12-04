@@ -27,12 +27,15 @@ impl Drop for Temp {
 fn candidate(path: &Path) -> artifacts::Candidate {
     fs::write(path, b"task-owned compiler output").unwrap();
     artifacts::Candidate {
+        kind: artifacts::ArtifactKind::Test,
         path: path.into(),
         target: path.parent().unwrap().into(),
         source: path.parent().unwrap().into(),
         profile: path.parent().unwrap().into(),
         fingerprint: path.with_extension("json"),
         fingerprint_sha256: String::new(),
+        fingerprint_identity: artifacts::Identity::read(path).unwrap(),
+        retained: None,
         key: "test".into(),
         last_used: 0,
         identity: artifacts::Identity::read(path).unwrap(),

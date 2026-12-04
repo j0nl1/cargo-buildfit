@@ -73,11 +73,72 @@ pub fn snapshot(roots: &[PathBuf], privileged: bool) -> Result<Snapshot> {
         if !out.status.success() {
             bail!("privileged consumer visibility unavailable; pruning skipped");
         }
-        return Ok(serde_json::from_slice(&out.stdout)?);
+        return retain_launcher(serde_json::from_slice(&out.stdout)?, roots);
     }
     #[cfg(windows)]
     let _ = privileged;
-    Ok(inspect(roots, std::process::id()))
+    retain_launcher(inspect(roots, std::process::id()), roots)
+}
+
+fn retain_launcher(mut snapshot: Snapshot, roots: &[PathBuf]) -> Result<Snapshot> {
+    // The probe excludes its owner to avoid counting maintenance's own handles.
+    // That must not permit deleting the running launcher's image or cwd.
+    for path in [
+        std::env::current_exe()?.canonicalize()?,
+        std::env::current_dir()?,
+    ] {
+        for root in roots {
+            if path.starts_with(root) {
+                snapshot.referenced_paths.insert(path.clone());
+                snapshot.broad_roots.insert(root.clone());
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for (index, fd) in fs::read_dir("/proc/self/fd")?.enumerate() {
+            if index >= 100_000 {
+                bail!("owner descriptor inspection limit reached");
+            }
+            let fd = fd?;
+            let number = fd.file_name().to_string_lossy().parse::<u32>()?;
+            let path = match fs::read_link(fd.path()) {
+                Ok(path) => path,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            // Our Cargo and validated session lock handles are coordination.
+            // Standard streams always remain consumers, even if redirected to a lock.
+            if number > 2
+                && (crate::locks::verified_session_fd(number as i32, &path)
+                    || path.file_name().is_some_and(|name| {
+                        [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"]
+                            .iter()
+                            .any(|lock| name == *lock)
+                    }))
+            {
+                continue;
+            }
+            for root in roots {
+                if path.starts_with(root) {
+                    snapshot.broad_roots.insert(root.clone());
+                    snapshot.referenced_paths.insert(path.clone());
+                }
+            }
+        }
+        for line in fs::read_to_string("/proc/self/maps")?.lines() {
+            if let Some(index) = line.find('/') {
+                let path = PathBuf::from(line[index..].trim_end_matches(" (deleted)"));
+                for root in roots {
+                    if path.starts_with(root) {
+                        snapshot.broad_roots.insert(root.clone());
+                        snapshot.referenced_paths.insert(path.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(snapshot)
 }
 
 #[cfg(target_os = "linux")]
@@ -347,3 +408,52 @@ mod macos_tests {
 
 #[cfg(windows)]
 pub use crate::windows::consumers::inspect;
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owner_file_descriptors_protect_the_target_without_counting_maintenance_locks() {
+        let path = std::env::temp_dir().join(format!(
+            "buildfit-owner-fd-{}-{}",
+            std::process::id(),
+            crate::lease::now()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let output = path.join("output");
+        std::fs::write(&output, "active stream").unwrap();
+        let held = std::fs::File::open(&output).unwrap();
+        let busy = retain_launcher(Snapshot::default(), std::slice::from_ref(&path)).unwrap();
+        assert!(busy.protected(&path));
+        drop(held);
+        std::fs::write(path.join(".cargo-lock"), "").unwrap();
+        let coordination = std::fs::File::open(path.join(".cargo-lock")).unwrap();
+        let idle = retain_launcher(
+            Snapshot {
+                precise_process_paths: true,
+                ..Default::default()
+            },
+            std::slice::from_ref(&path),
+        )
+        .unwrap();
+        assert!(!idle.protected(&path));
+        drop(coordination);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn an_excluded_owner_still_protects_the_running_launcher_image() {
+        let executable = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let root = executable.parent().unwrap().to_owned();
+        let snapshot = retain_launcher(
+            Snapshot {
+                precise_process_paths: true,
+                ..Default::default()
+            },
+            std::slice::from_ref(&root),
+        )
+        .unwrap();
+        assert!(snapshot.protects_candidate(&root, &executable));
+        assert!(snapshot.protected(&root));
+    }
+}

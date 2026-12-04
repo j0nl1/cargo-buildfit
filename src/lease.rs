@@ -2,6 +2,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -36,6 +37,8 @@ pub struct OwnedLease {
 }
 impl OwnedLease {
     pub fn new(state: &Path, roots: Vec<PathBuf>) -> Result<Self> {
+        fs::create_dir_all(state)?;
+        let _admission = crate::locks::Lock::acquire(&state.join("admission.lock"), true)?;
         let directory = state.join("leases");
         fs::create_dir_all(&directory)?;
         let pid = std::process::id();
@@ -71,48 +74,114 @@ impl Drop for OwnedLease {
     }
 }
 
-pub fn other_roots(state: &Path) -> Result<Vec<PathBuf>> {
-    let mut roots = vec![];
+#[cfg(test)]
+pub fn protected_roots(state: &Path) -> Result<Vec<PathBuf>> {
+    Ok(read_leases(state)?
+        .into_iter()
+        .filter(Lease::active)
+        .flat_map(|lease| lease.roots)
+        .collect())
+}
+
+// Before delegation, the calling launcher may retire its own idle cache. Other
+// live pipelines (including a nested invocation's parent) remain protected.
+pub fn maintenance_roots(state: &Path, preflight: bool) -> Result<Vec<PathBuf>> {
+    Ok(read_leases(state)?
+        .into_iter()
+        .filter(|lease| lease.active() && !(preflight && lease.pid == std::process::id()))
+        .flat_map(|lease| lease.roots)
+        .collect())
+}
+
+fn read_leases(state: &Path) -> Result<Vec<Lease>> {
     let directory = state.join("leases");
     if !directory.exists() {
-        return Ok(roots);
+        return Ok(vec![]);
     }
-    for p in fs::read_dir(directory)? {
-        let p = p?.path();
-        if p.extension().is_none_or(|v| v != "json") {
+    let mut leases = vec![];
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|v| v != "json") {
             continue;
         }
-        let lease: Lease = serde_json::from_slice(&fs::read(&p)?)
-            .map_err(|_| anyhow::anyhow!("unreadable lease; pruning skipped"))?;
-        if lease.pid != std::process::id() && lease.active() {
-            roots.extend(lease.roots);
+        if leases.len() >= 4096 {
+            bail!(
+                "lease inspection limit reached (4096 records); inspect stale state before retrying"
+            );
         }
+        let data = match (|| -> Result<Vec<u8>> {
+            let mut data = Vec::new();
+            crate::platform::open_read(&path)?
+                .take(1024 * 1024 + 1)
+                .read_to_end(&mut data)?;
+            if data.len() > 1024 * 1024 {
+                bail!("oversized lease {}; pruning skipped", path.display());
+            }
+            Ok(data)
+        })() {
+            Ok(data) => data,
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        leases.push(serde_json::from_slice(&data).map_err(|_| {
+            anyhow::anyhow!("unreadable lease {}; pruning skipped", path.display())
+        })?);
     }
-    Ok(roots)
+    Ok(leases)
+}
+
+// Ancestor reservations belong to the same nested pipeline; independent pipelines
+// sharing any qualified target reserve against the same repository-wide quota.
+pub fn quota_reserved_bytes(state: &Path, targets: &[PathBuf]) -> Result<u64> {
+    let mut ancestors = std::collections::BTreeSet::new();
+    let mut pid = std::process::id();
+    for _ in 0..128 {
+        let Some(parent) = crate::platform::parent_pid(pid) else {
+            break;
+        };
+        if parent == 0 || !ancestors.insert(parent) {
+            break;
+        }
+        pid = parent;
+    }
+    Ok(read_leases(state)?
+        .into_iter()
+        .filter(|lease| {
+            lease.pid != std::process::id()
+                && !ancestors.contains(&lease.pid)
+                && lease.active()
+                && lease.roots.iter().any(|root| {
+                    targets
+                        .iter()
+                        .any(|target| root.starts_with(target) || target.starts_with(root))
+                })
+        })
+        .fold(0u64, |bytes, lease| {
+            bytes.saturating_add(lease.headroom_bytes)
+        }))
+}
+
+#[cfg(test)]
+pub fn other_roots(state: &Path) -> Result<Vec<PathBuf>> {
+    Ok(read_leases(state)?
+        .into_iter()
+        .filter(|lease| lease.pid != std::process::id() && lease.active())
+        .flat_map(|lease| lease.roots)
+        .collect())
 }
 
 pub fn reserved_bytes(state: &Path) -> Result<u64> {
-    let dir = state.join("leases");
-    if !dir.exists() {
-        return Ok(0);
-    }
-    let mut bytes = 0u64;
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.extension().is_none_or(|s| s != "json") {
-            continue;
-        }
-        let data = match fs::read(path) {
-            Ok(data) => data,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        let lease: Lease = serde_json::from_slice(&data)?;
-        if lease.pid != std::process::id() && lease.active() {
-            bytes = bytes.saturating_add(lease.headroom_bytes);
-        }
-    }
-    Ok(bytes)
+    Ok(read_leases(state)?
+        .into_iter()
+        .filter(|lease| lease.pid != std::process::id() && lease.active())
+        .fold(0u64, |bytes, lease| {
+            bytes.saturating_add(lease.headroom_bytes)
+        }))
 }
 
 pub fn ancestor_reserved_bytes(state: &Path) -> Result<u64> {
@@ -127,24 +196,12 @@ pub fn ancestor_reserved_bytes(state: &Path) -> Result<u64> {
         }
         pid = parent;
     }
-    let dir = state.join("leases");
-    let mut bytes = 0u64;
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.extension().is_none_or(|s| s != "json") {
-            continue;
-        }
-        let data = match fs::read(path) {
-            Ok(data) => data,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        let lease: Lease = serde_json::from_slice(&data)?;
-        if ancestors.contains(&lease.pid) && lease.active() {
-            bytes = bytes.saturating_add(lease.headroom_bytes);
-        }
-    }
-    Ok(bytes)
+    Ok(read_leases(state)?
+        .into_iter()
+        .filter(|lease| ancestors.contains(&lease.pid) && lease.active())
+        .fold(0u64, |bytes, lease| {
+            bytes.saturating_add(lease.headroom_bytes)
+        }))
 }
 
 pub fn reserve(state: &Path, root: PathBuf, seconds: u64, reason: String) -> Result<PathBuf> {
@@ -152,6 +209,8 @@ pub fn reserve(state: &Path, root: PathBuf, seconds: u64, reason: String) -> Res
         bail!("reservation requires a reason and duration of 1..86400 seconds");
     }
     let root = fs::canonicalize(root)?;
+    fs::create_dir_all(state)?;
+    let _admission = crate::locks::Lock::acquire(&state.join("admission.lock"), true)?;
     let dir = state.join("leases");
     fs::create_dir_all(&dir)?;
     let value = Lease {
